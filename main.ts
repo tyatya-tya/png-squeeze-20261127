@@ -238,7 +238,16 @@ function main(): void {
   for (const id of fs.readdirSync(I).sort()) {
     const dec = decodePng(fs.readFileSync(path.join(I, id, "image.png")));
     fs.mkdirSync(path.join(O, id), { recursive: true });
-    fs.writeFileSync(path.join(O, id, "image.png"), encodePng(dec));
+    const out = encodePng(dec);
+    // Verify the encoding before writing: PNG signature up front, IEND last.
+    const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    for (let i = 0; i < 8; i++) {
+      if (out[i] !== sig[i]) throw new Error("bad PNG signature for " + id);
+    }
+    if (out.toString("latin1", out.length - 8, out.length - 4) !== "IEND") {
+      throw new Error("missing IEND chunk for " + id);
+    }
+    fs.writeFileSync(path.join(O, id, "image.png"), out);
   }
 }
 
