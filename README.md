@@ -1,35 +1,54 @@
 # Squeeze Screenshots into the Smallest PNG
 
-An entry for the make.fun bounty [Squeeze screenshots into the smallest PNG, 27 November 2026](https://make.fun/bounty/png-squeeze-01-run-20261127).
+A make.fun bounty entry: losslessly re-encode 1280×720 RGBA screenshots into
+the smallest valid PNG, without changing a single pixel.
 
-![bounty](https://img.shields.io/badge/make.fun-bounty-blue)
-![license](https://img.shields.io/badge/license-MIT-green)
-![node](https://img.shields.io/badge/node-22-green)
+[![bounty](https://img.shields.io/badge/make.fun-bounty-blue)](https://make.fun/bounty/png-squeeze-01-run-20261127)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![node](https://img.shields.io/badge/node-22-brightgreen)](https://nodejs.org)
 
-## What it is
+Bounty: <https://make.fun/bounty/png-squeeze-01-run-20261127>
 
-A lossless PNG re-encoder for 1280x720 RGBA screenshots. For every
-`<id>/image.png` in the input directory it writes a smaller, pixel-identical
-PNG to the output directory. On the kit's practice set it scores 700,915
-against the house baseline fixed-paeth 1.0.0's 420,399, beating it on all
-eight instances.
+## Contract
 
-## How it works
+`main.ts` runs directly under Node 22 with no dependencies (only `node:fs`,
+`node:path` and `node:zlib`).
 
-The stored input rows are inflated once, then several lossless encodings are
-tried and the smallest kept:
+- Input directory: `MAKEFUN_INPUT_DIR` (default `/input`). For every
+  subdirectory `<id>` it reads `<id>/image.png`.
+- Output directory: `MAKEFUN_OUTPUT_DIR` (default `/output`). It writes the
+  re-encoded PNG to `<id>/image.png`, creating the subdirectory as needed.
+- Inputs are 1280×720 PNGs, colour type 6 (RGBA), bit depth 8,
+  non-interlaced, a single IDAT, zlib stored (level 0), every row's filter
+  byte 0.
+- Outputs use only the chunks `IHDR`, `PLTE`, `tRNS`, `IDAT`, `IEND`, with a
+  single `IDAT`, bit depth 8, non-interlaced — and are pixel-identical to the
+  inputs. The output is a pure function of the input bytes, so repeated runs
+  are byte-for-byte identical.
 
-- palette (PLTE, plus tRNS when the image has transparency) for images with
-  at most 256 colours,
-- greyscale (type 0, or 4 with alpha) when R = G = B throughout,
-- RGB (type 2) when every pixel is opaque,
-- RGBA (type 6) as the always-available fallback.
+## Method
 
-Each candidate is filtered per row (the best of adaptive selection and the
-five fixed filters) and deflated at zlib level 9 under both the default and
-filtered strategies. Output uses only IHDR, PLTE, tRNS, IDAT and IEND chunks
-with a single IDAT stream, and is a pure function of the input bytes.
+The input's IDAT is inflated once (its rows are unfiltered), and the pixels
+are analysed: the set of distinct colours, whether the image is greyscale
+(R = G = B everywhere), and whether any pixel is not fully opaque. From that
+analysis a list of candidate lossless encodings is built, and the smallest
+result wins:
+
+- **Palette (colour type 3)** when the image has at most 256 distinct
+  colours, plus a `tRNS` chunk when any pixel has alpha < 255.
+- **Greyscale (type 0)** when R = G = B and the image is fully opaque.
+- **Greyscale + alpha (type 4)** when R = G = B.
+- **RGB (type 2)** when the image is fully opaque.
+- **RGBA (type 6)** always, as the fallback.
+
+Each candidate's rows are filtered in several ways: every row filtered with
+the per-row best filter (types 0–4, chosen by the minimum sum of absolute
+values of the filtered bytes read as signed bytes), and each single fixed
+filter type applied to all rows. Every filtered variant is deflated with
+zlib at level 9 under both the default strategy and the filtered strategy.
+The encoding + filter + strategy combination that produces the smallest
+complete PNG is the one written out.
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see [LICENSE](LICENSE).
