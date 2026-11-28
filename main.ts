@@ -315,6 +315,15 @@ function main(): void {
     const src = path.join(inputDir, id, "image.png");
     const img = decodeInput(fs.readFileSync(src));
     const out = encodeSmallest(img);
+    // Structural self-check before writing anything: the buffer must start
+    // with the PNG signature, and its last chunk must be IEND (a chunk's
+    // type field sits at bytes length-8..length-4 of the file's tail).
+    if (out.length < 20 || !out.subarray(0, 8).equals(PNG_SIG)) {
+      throw new Error("encoded output for " + id + " lacks the PNG signature");
+    }
+    if (out.toString("ascii", out.length - 8, out.length - 4) !== "IEND") {
+      throw new Error("encoded output for " + id + " does not end with IEND");
+    }
     const destDir = path.join(outputDir, id);
     fs.mkdirSync(destDir, { recursive: true });
     fs.writeFileSync(path.join(destDir, "image.png"), out);
