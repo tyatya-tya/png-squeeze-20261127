@@ -114,9 +114,16 @@ function paeth(a: number, b: number, c: number): number {
   return c;
 }
 
-// Write filter `filter` applied to `row` into `out` (same length as row).
-// `prev` is the previous unfiltered row, or null for the first row.
-function filterRow(filter: number, row: Buffer, prev: Buffer | null, bpp: number, out: Buffer): void {
+// Write filter `filter` applied to `row` into `out` (same length as row;
+// `prev` is the previous unfiltered row, or null for the first row), and
+// return the sum of the absolute values of the filtered bytes read as
+// signed (-128..127) — the usual heuristic for picking a row filter. The
+// filtered bytes are always written in full; only the scoring is
+// abandoned (returning -1) as soon as the running sum reaches `cap`,
+// since the row then cannot be the best-scoring one.
+function filterRowFull(filter: number, row: Buffer, prev: Buffer | null, bpp: number, out: Buffer, cap: number): number {
+  let s = 0;
+  let capped = false;
   for (let i = 0; i < row.length; i++) {
     const x = row[i];
     const a = i >= bpp ? row[i - bpp] : 0;
@@ -128,19 +135,14 @@ function filterRow(filter: number, row: Buffer, prev: Buffer | null, bpp: number
     else if (filter === 2) v = x - b;
     else if (filter === 3) v = x - ((a + b) >> 1);
     else v = x - paeth(a, b, c);
-    out[i] = v & 0xff;
+    const byte = v & 0xff;
+    out[i] = byte;
+    if (!capped) {
+      s += byte < 128 ? byte : 256 - byte;
+      if (s >= cap) capped = true;
+    }
   }
-}
-
-// Sum of absolute values of the bytes read as signed (-128..127): the usual
-// heuristic for picking a row filter.
-function signedAbsSum(buf: Buffer): number {
-  let s = 0;
-  for (let i = 0; i < buf.length; i++) {
-    const b = buf[i];
-    s += b < 128 ? b : 256 - b;
-  }
-  return s;
+  return capped ? -1 : s;
 }
 
 // --------------------------------------------------------------- candidates
@@ -226,36 +228,44 @@ function buildCandidates(img: Decoded): Candidate[] {
 
 // ------------------------------------------------------------ encode search
 
-// Produce the filtered byte stream for one candidate: either one fixed
-// filter for every row (fixed = 0..4) or the per-row best filter (fixed = -1).
-function filteredStream(cand: Candidate, width: number, height: number, fixed: number): Buffer {
+// Produce all six filtered byte streams for one candidate in a single
+// pass over the rows: index 0 uses the per-row best filter, index f + 1
+// uses filter f for every row. Each row is filtered once per filter type
+// and the result is shared between the adaptive stream and the matching
+// fixed stream, instead of re-filtering the image for every stream.
+function filteredStreams(cand: Candidate, width: number, height: number): Buffer[] {
   const rowLen = width * cand.bpp;
-  const out = Buffer.alloc(height * (rowLen + 1));
-  const scratch: Buffer[] = [];
-  for (let f = 0; f < 5; f++) scratch.push(Buffer.alloc(rowLen));
+  const streams: Buffer[] = [];
+  for (let i = 0; i < 6; i++) streams.push(Buffer.alloc(height * (rowLen + 1)));
   for (let y = 0; y < height; y++) {
     const row = cand.rows.subarray(y * rowLen, (y + 1) * rowLen);
     const prev = y > 0 ? cand.rows.subarray((y - 1) * rowLen, y * rowLen) : null;
-    const outRow = out.subarray(y * (rowLen + 1) + 1, (y + 1) * (rowLen + 1));
-    if (fixed >= 0) {
-      out[y * (rowLen + 1)] = fixed;
-      filterRow(fixed, row, prev, cand.bpp, outRow);
-    } else {
-      let bestFilter = 0;
-      let bestSum = Infinity;
-      for (let f = 0; f < 5; f++) {
-        filterRow(f, row, prev, cand.bpp, scratch[f]);
-        const s = signedAbsSum(scratch[f]);
-        if (s < bestSum) {
-          bestSum = s;
-          bestFilter = f;
-        }
+    let bestFilter = 0;
+    let bestSum = Infinity;
+    for (let f = 0; f < 5; f++) {
+      const fixedStream = streams[f + 1];
+      fixedStream[y * (rowLen + 1)] = f;
+      const outRow = fixedStream.subarray(y * (rowLen + 1) + 1, (y + 1) * (rowLen + 1));
+      // A filter whose running score reaches bestSum cannot win the row
+      // (the comparison is strict); filterRowFull notes that and stops
+      // scoring, but the bytes are still written in full for this stream.
+      const s = filterRowFull(f, row, prev, cand.bpp, outRow, bestSum);
+      if (s >= 0) {
+        bestSum = s;
+        bestFilter = f;
       }
-      out[y * (rowLen + 1)] = bestFilter;
-      scratch[bestFilter].copy(outRow);
     }
+    const adaptive = streams[0];
+    adaptive[y * (rowLen + 1)] = bestFilter;
+    const bestStream = streams[bestFilter + 1];
+    bestStream.copy(
+      adaptive,
+      y * (rowLen + 1) + 1,
+      y * (rowLen + 1) + 1,
+      (y + 1) * (rowLen + 1),
+    );
   }
-  return out;
+  return streams;
 }
 
 function ihdr(width: number, height: number, colorType: number): Buffer {
@@ -279,7 +289,44 @@ function assemblePng(width: number, height: number, cand: Candidate, idat: Buffe
   return Buffer.concat(parts);
 }
 
-function encodeSmallest(img: Decoded): Buffer {
+// Deflate `stream` at level 9 under `strategy`, exactly as deflateSync
+// would (same bytes), but give up and resolve to null as soon as the
+// compressed output reaches `limit` bytes: the final length can only be
+// greater, so such a variant can never beat the incumbent best and its
+// exact size is irrelevant. With limit = Infinity this never gives up.
+function deflateCapped(stream: Buffer, strategy: number, limit: number): Promise<Buffer | null> {
+  return new Promise((resolve, reject) => {
+    const zip = zlib.createDeflate({ level: 9, strategy });
+    const parts: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    zip.on("data", (part: Buffer) => {
+      if (settled) return;
+      parts.push(part);
+      total += part.length;
+      if (total >= limit) {
+        settled = true;
+        zip.destroy();
+        resolve(null);
+      }
+    });
+    zip.on("end", () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(parts));
+      }
+    });
+    zip.on("error", (err: Error) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    zip.end(stream);
+  });
+}
+
+async function encodeSmallest(img: Decoded): Promise<Buffer> {
   let best: Buffer | null = null;
   for (const cand of buildCandidates(img)) {
     // Cheap size bookkeeping: PNG size is fixed overhead + IDAT length, so
@@ -287,10 +334,16 @@ function encodeSmallest(img: Decoded): Buffer {
     let overhead = 8 + 25 + 12 + 12; // signature + IHDR + IDAT header/crc + IEND
     if (cand.plte) overhead += 12 + cand.plte.length;
     if (cand.trns) overhead += 12 + cand.trns.length;
+    const streams = filteredStreams(cand, img.width, img.height);
     for (const fixed of [-1, 0, 1, 2, 3, 4]) {
-      const stream = filteredStream(cand, img.width, img.height, fixed);
+      const stream = streams[fixed + 1];
       for (const strategy of [zlib.constants.Z_DEFAULT_STRATEGY, zlib.constants.Z_FILTERED]) {
-        const deflated = zlib.deflateSync(stream, { level: 9, strategy });
+        // The variant only matters if overhead + its deflated length is
+        // strictly below the incumbent's length; cap the deflate there.
+        const limit = best === null ? Infinity : best.length - overhead;
+        if (limit <= 0) continue;
+        const deflated = await deflateCapped(stream, strategy, limit);
+        if (deflated === null) continue;
         if (best === null || overhead + deflated.length < best.length) {
           best = assemblePng(img.width, img.height, cand, deflated);
         }
@@ -303,7 +356,7 @@ function encodeSmallest(img: Decoded): Buffer {
 
 // --------------------------------------------------------------------- main
 
-function main(): void {
+async function main(): Promise<void> {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   const entries = fs
@@ -314,7 +367,7 @@ function main(): void {
   for (const id of entries) {
     const src = path.join(inputDir, id, "image.png");
     const img = decodeInput(fs.readFileSync(src));
-    const out = encodeSmallest(img);
+    const out = await encodeSmallest(img);
     // Structural self-check before writing anything: the buffer must start
     // with the PNG signature, and its last chunk must be IEND (a chunk's
     // type field sits at bytes length-8..length-4 of the file's tail).
